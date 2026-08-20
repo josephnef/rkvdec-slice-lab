@@ -127,6 +127,7 @@ Full environment details, versions, and the traps: **[docs/REPRODUCE.md](docs/RE
 ## Layout
 
 ```
+CLAUDE.md           orientation for coding agents: rules, dead ends, conventions
 docs/REPRODUCE.md   step-by-step environment setup, versions, known traps
 docs/FINDINGS.md    every measurement, with the exact numbers
 docs/MECHANISM.md   source-level analysis of MPP, with file:line citations
@@ -160,3 +161,8 @@ slices for H.264 and 4 slice segments for H.265.
 - The mainline V4L2-stateless rkvdec path is **untested**.
 - Not upstreamed to Rockchip. The `disable_error=1` workaround is userspace-only
   and needs no patch.
+- The scripts were run from a clean checkout on a wiped board to confirm they
+  reproduce the documented numbers — transcript in
+  [results/verification-run.md](results/verification-run.md).
+
+MIT licensed — see [LICENSE](LICENSE).
