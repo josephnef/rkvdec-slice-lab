@@ -1,0 +1,7 @@
+# generated artefacts — everything the scripts produce
+*.yuv
+*.fr
+*.raw
+*.cut
+__pycache__/
+tools/slice_probe
