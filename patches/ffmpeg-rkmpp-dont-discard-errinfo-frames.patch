@@ -1,0 +1,57 @@
+Subject: [PATCH] lavc/rkmppdec: stop discarding decodable frames on errinfo
+
+Two problems, both measured on RK3588 (vendor kernel 6.1.115, MPP develop
+c08762eb) with a real 8-slice camera stream losing one slice per damaged
+picture.
+
+1) rkmppdec never sets MPP_DEC_SET_DISABLE_ERROR. With it unset, MPP's
+   `ref_err` path makes the HAL skip hardware submission entirely
+   (hal_h264d_vdpu34x.c: `if (parse_err || (ref_err && !disable_error)) goto
+   __RETURN;`), so the decoder returns stale buffers and the picture freezes on
+   the last good frame until the next IDR. Whether it happens is a race between
+   MPP's parser thread and its hardware-done callback, and it fires *more* often
+   under realistic consumer back-pressure: over six runs of the same file,
+   flagged-frame counts were 4 39 41 18 32 46 by default, and 5 5 5 5 5 5 with
+   disable_error set.
+
+2) Any frame carrying errinfo is turned into a fatal AVERROR_UNKNOWN. Those
+   frames are usually fine: RKVDEC conceals a lost slice from a reference frame,
+   and the damage stays inside the lost slice's macroblock rows plus one
+   deblocking row. Discarding them turns a recoverable glitch into a dead
+   stream. errinfo is also not a reliable signal — on the measured stream 32
+   frames were flagged while 60 were actually damaged, and identical loss events
+   flagged differently from run to run.
+
+Set the config knob, and downgrade errinfo to AV_FRAME_FLAG_CORRUPT so the
+application can decide.
+
+---
+ libavcodec/rkmppdec.c | 18 ++++++++++++++----
+ 1 file changed, 14 insertions(+), 4 deletions(-)
+
+--- a/libavcodec/rkmppdec.c
++++ b/libavcodec/rkmppdec.c
+@@ -XXX,6 +XXX,14 @@ static int rkmpp_init_decoder(AVCodecContext *avctx)
++    /* Without this, a single errored reference makes MPP skip hardware
++     * submission for every following frame and the output freezes until the
++     * next IDR. */
++    {
++        RK_U32 disable_error = 1;
++        ret = decoder->mpi->control(decoder->ctx, MPP_DEC_SET_DISABLE_ERROR,
++                                    &disable_error);
++        if (ret != MPP_OK)
++            av_log(avctx, AV_LOG_WARNING, "Failed to disable MPP error gating.\n");
++    }
++
+@@ -XXX,9 +XXX,10 @@ static int rkmpp_retrieve_frame(AVCodecContext *avctx, AVFrame *frame)
+-    } else if (mpp_frame_get_errinfo(mppframe)) {
+-        av_log(avctx, AV_LOG_ERROR, "Received a errinfo frame.\n");
+-        ret = AVERROR_UNKNOWN;
+-        goto fail;
++    } else if (mpp_frame_get_errinfo(mppframe)) {
++        /* The hardware concealed what it could; the picture is normally
++         * watchable. Flag it rather than killing the stream. */
++        av_log(avctx, AV_LOG_WARNING, "Frame decoded with errors (errinfo %x).\n",
++               mpp_frame_get_errinfo(mppframe));
++        frame->flags |= AV_FRAME_FLAG_CORRUPT;
+     }

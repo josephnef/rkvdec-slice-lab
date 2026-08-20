@@ -11,7 +11,11 @@ unrelated stacks. It is a measurement repo, not a library. Nothing here ships
 into a product.
 
 The answer is in `README.md`. Short version: both hardware decoders cope; the
-software above them does not, in two unrelated ways. Don't restate that
+software above them does not, in two unrelated ways — and **both are fixable in
+software**, which is the point of `docs/FIXES.md` and `patches/`. Do not present
+bitstream repair as the remedy without mentioning that the error policy can just
+be fixed; on VAAPI the repair is a no-op or harmful, while a small libavutil
+patch recovers the whole stream at 69.9 dB. Don't restate that
 conclusion from memory — cite `docs/FINDINGS.md`, which carries the numbers, and
 `docs/MECHANISM.md`, which carries the `file:line` citations into MPP.
 
@@ -144,6 +148,11 @@ was actually reached and then caught.
   `FINDINGS.md §4.3` shows the pattern (both samples recorded, correction noted).
 - **Regenerating `results/`** → those logs back specific claims in the docs. If
   you replace them, re-check that the quoted numbers still match.
+- **Proposing a fix** → prove it before writing it down. `tools/vasync_shim.c`
+  is the pattern: an `LD_PRELOAD` that changes exactly one thing, so the claim
+  "this surface was always usable" is demonstrated rather than argued. Patches
+  in `patches/` are written against upstream and are NOT build-tested here —
+  say so if you cite them.
 
 ## MPP source
 

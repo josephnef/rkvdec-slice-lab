@@ -90,7 +90,30 @@ See [docs/FINDINGS.md §10](docs/FINDINGS.md).
 
 ---
 
-## If you are building a NAL-repair loop
+## Do you actually need a bitstream repair? Probably not
+
+Both failures are software policy and both are fixable — see
+**[docs/FIXES.md](docs/FIXES.md)**, with patches in `patches/`.
+
+| | fix the software | replay the lost slice instead |
+|---|---|---|
+| **Rockchip MPP** | `base:disable_error=1` — one config line, no patch. Latch gone: `5 5 5 5 5 5` under load vs `4 39 41 18 32 46` | helps (36.7 → 64.1 dB) |
+| **Intel VAAPI** | small `libavutil` patch. 161/161 frames at **69.9 dB** | **no-op** on H.264, **−20 dB** on H.265 |
+
+On VAAPI, no existing ffmpeg flag helps (`-fflags +output_corrupt`,
+`-flags2 +ignore_err`, `-err_detect ignore_err`, `-hwaccel_flags
++ignore_err/+unsafe_output` all still abort at frame 25 of 161) because the
+failure is below the codec layer. `tools/vasync_shim.c` proves the fix with an
+`LD_PRELOAD` before you patch anything: downgrading *only*
+`VA_STATUS_ERROR_DECODING_ERROR` turns 25 frames into 161 at 69.9 dB.
+
+So the honest case for a repair layer is narrow: **"I ship a decoder stack I
+cannot change."** Otherwise fixing the error policy is smaller, portable, and
+gives a better picture.
+
+---
+
+## If you are building a NAL-repair loop anyway
 
 Substituting a lost slice with the previous frame's slice at the same position
 works, and beats every alternative measured:
@@ -172,10 +195,13 @@ CLAUDE.md           orientation for coding agents: rules, dead ends, conventions
 docs/REPRODUCE.md   step-by-step environment setup, versions, known traps
 docs/FINDINGS.md    every measurement, with the exact numbers
 docs/MECHANISM.md   source-level analysis of MPP, with file:line citations
+docs/FIXES.md       how to fix the software instead of repairing the bitstream
+patches/            ffmpeg patches for the VAAPI and rkmpp error policies
 tools/nalcut.py     Annex-B slice surgery: list/drop/repair/trunc/dropau/aud
 tools/slice_probe.c MPP decode harness that reports errinfo and dumps every frame
 tools/compare_yuv.py per-frame PSNR + damage localised to macroblock rows
 tools/freeze_check.py detects the freeze latch via bit-exact buffer periodicity
+tools/vasync_shim.c  LD_PRELOAD proving the VA surface ffmpeg discards is good
 scripts/           numbered; 00-50 Rockchip, 60 VA-API (different machine)
 results/           raw logs from the runs the docs quote, incl. results/vaapi/
 samples/           2 s of real SigmaStar multi-slice output

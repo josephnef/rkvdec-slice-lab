@@ -1,0 +1,44 @@
+Subject: [PATCH] lavu/hwcontext_vaapi: keep surfaces the driver decoded with errors
+
+vaSyncSurface() returns VA_STATUS_ERROR_DECODING_ERROR when the picture was
+decoded from an incomplete slice set — a lost RTP packet, a truncated NAL. The
+surface still holds a picture: the hardware decoded every slice it received and
+concealed the rest. Measured on Intel iHD 25.2.3 (Alder Lake-N) with a 2560x1920
+8-slice H.264 stream missing one slice per damaged picture, the surface is
+69.9 dB PSNR against a clean decode, with the difference confined to the
+macroblock rows of the lost slice plus one deblocking row.
+
+Today that surface is discarded and AVERROR(EIO) propagates all the way up, so
+`ffmpeg -hwaccel vaapi` aborts with "Conversion failed!" on the first lost
+slice. In the same run ffmpeg reports "0 decode errors" — the decoder never
+complained, only the sync did. None of the existing tolerance knobs help
+(-fflags +output_corrupt, -flags2 +ignore_err, -err_detect ignore_err,
+-hwaccel_flags +ignore_err/+unsafe_output all still abort), because the failure
+is below the codec layer.
+
+Downgrade this one status to a warning, mark the frame corrupt, and let the
+application decide. Every other vaSyncSurface() failure keeps the old behaviour.
+
+---
+ libavutil/hwcontext_vaapi.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+--- a/libavutil/hwcontext_vaapi.c
++++ b/libavutil/hwcontext_vaapi.c
+@@ -XXX,7 +XXX,15 @@ static int vaapi_map_frame(AVHWFramesContext *hwfc,
+ 
+     vas = vaSyncSurface(hwctx->display, surface_id);
+-    if (vas != VA_STATUS_SUCCESS) {
++    if (vas == VA_STATUS_ERROR_DECODING_ERROR) {
++        /* The picture was decoded from an incomplete slice set. The hardware
++         * decoded what it received and concealed the rest, so the surface is
++         * usable; flag it and let the caller decide. */
++        av_log(hwfc, AV_LOG_WARNING, "Surface %#x was decoded with errors; "
++               "mapping it anyway and marking the frame corrupt.\n", surface_id);
++        dst->flags |= AV_FRAME_FLAG_CORRUPT;
++    } else if (vas != VA_STATUS_SUCCESS) {
+         av_log(hwfc, AV_LOG_ERROR, "Failed to sync surface "
+                "%#x: %d (%s).\n", surface_id, vas, vaErrorStr(vas));
+         err = AVERROR(EIO);
+         goto fail;
+     }

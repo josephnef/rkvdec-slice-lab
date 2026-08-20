@@ -135,6 +135,44 @@ else
 fi
 
 echo
+echo "########## can stock ffmpeg be told to tolerate it? ##########"
+echo "  (all of these are codec-layer options; the failure is below that layer)"
+try_flag() {
+    local desc=$1; shift
+    ffmpeg -y -hide_banner -loglevel error "$@" \
+        -hwaccel vaapi -hwaccel_device "$DRI" -hwaccel_output_format vaapi \
+        -i "$OUT/va_drop.$CODEC" -vf 'hwdownload,format=nv12' -pix_fmt yuv420p \
+        -f rawvideo "$OUT/va_try.yuv" 2>/dev/null || true
+    printf '  %-38s frames=%s\n' "$desc" "$(frames_of "$OUT/va_try.yuv")"
+}
+try_flag "(nothing)"
+try_flag "-fflags +output_corrupt"       -fflags +output_corrupt
+try_flag "-flags2 +ignore_err"           -flags2 +ignore_err
+try_flag "-err_detect ignore_err"        -err_detect ignore_err
+try_flag "-hwaccel_flags +ignore_err"    -hwaccel_flags +ignore_err
+try_flag "-hwaccel_flags +unsafe_output" -hwaccel_flags +unsafe_output
+rm -f "$OUT/va_try.yuv"
+
+echo
+echo "########## the software fix: tolerate only VA_STATUS_ERROR_DECODING_ERROR ##"
+SHIM="$TOOLS/vasync_shim.so"
+if cc -shared -fPIC -O2 -o "$SHIM" "$TOOLS/vasync_shim.c" -ldl 2>/dev/null; then
+    LD_PRELOAD="$SHIM" ffmpeg -y -hide_banner -loglevel error \
+        -hwaccel vaapi -hwaccel_device "$DRI" -hwaccel_output_format vaapi \
+        -i "$OUT/va_drop.$CODEC" -vf 'hwdownload,format=nv12' -pix_fmt yuv420p \
+        -f rawvideo "$OUT/va_fixed.yuv" 2>&1 | grep vasync_shim | sed 's/^/  /' || true
+    printf '  %-38s frames=%s\n' "with vasync_shim" "$(frames_of "$OUT/va_fixed.yuv")"
+    echo "  recovered picture vs a clean VAAPI decode:"
+    if [ "$(probe_readback clean)" -gt 0 ]; then
+        python3 "$CMPYUV" "$OUT/va_clean_rb.yuv" "$OUT/va_fixed.yuv" \
+            -w "$W" -H "$H" | sed -n '2,5p' | sed 's/^/  /'
+    fi
+    echo "  (diagnostic only — the real fix is patches/ffmpeg-vaapi-*.patch)"
+else
+    echo "  (could not build the shim; needs a C compiler)"
+fi
+
+echo
 echo "########## exact failure, and what libavcodec says ##########"
 grep -m1 -iE 'sync surface|transfer data' "$OUT/va_drop_rb.err" 2>/dev/null | sed 's/^/  drop:   /' || true
 ffmpeg -hide_banner -loglevel error -i "$OUT/va_repair.$CODEC" -frames:v 40 -f null - 2>&1 \
