@@ -50,6 +50,7 @@ Scripts are numbered and run in order, on the decoder board:
 # optional, needs a SigmaStar camera (or use samples/):
 CAMERA=… CAMERA_PASS=… ./scripts/40-camera-slices.sh
 ./scripts/50-camera-matrix.sh
+./scripts/70-mpp-fix.sh          # fix vs bitstream repair, head to head
 ```
 
 `scripts/60-vaapi-matrix.sh` runs on a **different machine** — an Intel/AMD box
@@ -94,9 +95,12 @@ was actually reached and then caught.
    Verify damage with `compare_yuv.py` against a clean decode, not with the flag.
 
 5. **A frozen decoder is not a damaged decoder.** If output stops changing, run
-   `tools/freeze_check.py`. Bit-identical frames at a fixed period mean MPP
-   stopped decoding and is recycling pool buffers — a completely different
-   failure from propagating corruption, and it needs a different fix.
+   `tools/freeze_check.py`, and scan the WHOLE stream — the latch is a race, so
+   the first loss event may not be the one that fires (this bit us: scanning
+   only after loss #1 reported "no latch" while loss #2 had frozen 6 frames).
+   Read `compare_yuv.py`'s dirty-MB-rows column, not the dB: a frozen frame in a
+   static scene scores 52 dB while 18% of its pixels are wrong, because it is
+   uniformly slightly wrong rather than locally very wrong.
 
 6. **Frame-count shifts break index-wise PSNR.** When whole access units are
    dropped, frame *i* of the damaged sequence is a different source frame from

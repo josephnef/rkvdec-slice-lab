@@ -97,8 +97,13 @@ Both failures are software policy and both are fixable — see
 
 | | fix the software | replay the lost slice instead |
 |---|---|---|
-| **Rockchip MPP** | `base:disable_error=1` — one config line, no patch. Latch gone: `5 5 5 5 5 5` under load vs `4 39 41 18 32 46` | helps (36.7 → 64.1 dB) |
-| **Intel VAAPI** | small `libavutil` patch. 161/161 frames at **69.9 dB** | **no-op** on H.264, **−20 dB** on H.265 |
+| **Rockchip MPP** | `base:disable_error=1` — one config line, no patch. Stops the freeze: `5 4 5 5 5 5` under load vs `33 18 46 46 32 46`. Damage left at the hardware's own concealment, **38 dB**, confined to the lost slice | also no freeze, and fills the hole better: **63.5 dB** |
+| **Intel VAAPI** | small `libavutil` patch. **161/161 frames at 69.9 dB** | **no-op** on H.264, **−20 dB** on H.265 |
+
+They are not alternatives on Rockchip — the fix stops the *catastrophic* failure
+(a frozen stream), the repair improves the *quality* of the surviving glitch.
+Doing both is better than either; if you can only do one, do the fix. On VAAPI
+the fix is strictly better and the repair does nothing useful.
 
 On VAAPI, no existing ffmpeg flag helps (`-fflags +output_corrupt`,
 `-flags2 +ignore_err`, `-err_detect ignore_err`, `-hwaccel_flags
@@ -170,6 +175,7 @@ git clone <this-repo> ~/rkvdec-slice-lab && cd ~/rkvdec-slice-lab
 ./scripts/10-make-corpus.sh        # synthetic multi-slice corpus via ffmpeg
 ./scripts/20-synthetic-matrix.sh   # the slice-loss matrix
 ./scripts/30-latch-race.sh         # the freeze latch, its trigger, and the fix
+./scripts/70-mpp-fix.sh            # fix vs bitstream repair, head to head
 
 # optional: real camera end-to-end
 CAMERA=192.168.1.10 CAMERA_PASS=secret ./scripts/40-camera-slices.sh

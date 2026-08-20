@@ -41,12 +41,37 @@ of the condition and the latch cannot form.
 
 **Measured.** Real camera stream, one slice lost four times, consumer reading
 every frame (the realistic case), six runs each — count of errinfo-flagged
-frames:
+frames (`scripts/70-mpp-fix.sh`, re-run 2026-08-20):
 
 ```
-default          : 4 39 41 18 32 46      <- latches, output freezes
-disable_error=1  : 5  5  5  5  5  5      <- stable, picture keeps updating
+default            : 33 18 46 46 32 46    <- latches every run
+base:disable_error : 5  4  5  5  5  5     <- stable
+repaired bitstream : 0  0  0  0  0  0
 ```
+
+And what that means for the picture, in a window where the latch fired
+(frames 65-72, second loss event):
+
+```
+                          psnr   pix%   dirty MB-rows
+default              65   38.02  7.95   47-64      <- honest slice damage
+                     66   52.19 18.59   0-119      <- FROZEN: whole picture stale
+                     71   37.93 19.87   0-119
+disable_error=1      65   38.02  7.95   47-64
+                     66   38.03  7.93   47-64      <- still decoding, damage local
+                     71   38.05  7.88   47-64
+repaired bitstream   65   63.46  0.92   47-64
+                     71   63.46  0.92   47-64
+```
+
+`freeze_check` over the whole stream confirms it: default →
+`FREEZE LATCH: 21 frame pairs bit-identical at period 6`; `disable_error` and
+the repaired stream → `no latch, decoder kept running`.
+
+Read the **dirty-rows** column, not the dB. A frozen frame in a near-static
+scene is numerically close everywhere and wrong everywhere, which flatters its
+PSNR (52 dB while 18% of pixels are wrong) — exactly the trap that makes this
+bug look benign in a summary statistic.
 
 **Caveats.** It suppresses the flag as well as the gating, so you lose MPP's
 (already unreliable — see [FINDINGS.md §5](FINDINGS.md)) damage signal. And it
@@ -151,19 +176,30 @@ what the flag exists for.
 | You use FFmpeg-VAAPI | `patches/ffmpeg-vaapi-*.patch` (or the shim to confirm before patching) |
 | You cannot patch or configure the decoder at all | Then repair the bitstream — but see below |
 
-**The repair is the weaker option**, and on VAAPI it is worse than useless:
+**On VAAPI the repair is worse than useless.** On Rockchip the two are not
+alternatives at all — they fix different things:
 
 | | Rockchip MPP | Intel VAAPI |
 |---|---|---|
-| fix the software | latch gone, picture keeps updating | 161/161 frames at **69.9 dB** |
-| replay the lost slice instead | helps (36.7 → 64.1 dB depending on content) | **no-op** on H.264 (libavcodec rejects the slice on `frame_num`), **−20 dB** on H.265 |
+| **fix the software** | stops the freeze. Damage left at the hardware's own concealment quality: **38 dB**, confined to the lost slice | **161/161 frames at 69.9 dB** — complete recovery |
+| **replay the lost slice** | also no freeze, and fills the hole much better: **63.5 dB** | **no-op** on H.264 (libavcodec rejects the slice on `frame_num`), **−20 dB** on H.265 |
+
+So, precisely:
+
+- **On VAAPI**, fixing the software is strictly better. The repair does nothing
+  useful and on HEVC costs 20 dB.
+- **On Rockchip**, the fix is what stops the catastrophic failure (a frozen
+  stream); the repair is what improves the *quality* of the surviving glitch
+  (38 → 63.5 dB). Doing both is better than either. If you can only do one, do
+  the fix — a 38 dB glitch confined to a few macroblock rows for the rest of a
+  GOP is a far better outcome than a frozen picture.
 
 Slice replay is also decoder-specific by construction — it only works at all on
 MPP because MPP's frame-boundary detection ignores `frame_num`
-([FINDINGS.md §9.2](FINDINGS.md)). Fixing the error policy is portable, smaller,
-and gives a better picture.
+([FINDINGS.md §9.2](FINDINGS.md)).
 
 The honest case for a repair layer is narrower than "hardware decoders can't do
-slices": it is *"I ship a binary decoder stack I cannot change"*. If that is the
-situation, repair away — and rewrite the substituted slice header rather than
-copying it, or it will not survive contact with a second decoder.
+slices": it is *"I want better concealment than the hardware gives me, on a
+decoder I have already made robust"*, or *"I ship a binary decoder stack I
+cannot change"*. In the second case, rewrite the substituted slice header rather
+than copying it, or it will not survive contact with a second decoder.
