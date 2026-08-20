@@ -48,6 +48,29 @@ the HTTP API reachable.
 If you have no camera, `samples/` holds 2 s of real SigmaStar multi-slice output
 for both codecs.
 
+### VA-API box (optional — for `scripts/60-vaapi-matrix.sh`)
+
+| | what we used |
+|---|---|
+| Board | Radxa X4 (Intel N100, Alder Lake-N) |
+| OS | Debian 13 trixie, kernel 6.12 |
+| GPU | `8086:46d1` UHD Graphics, `/dev/dri/renderD128` |
+| Driver | Intel iHD 25.2.3, VA-API 1.22 (`libva 2.22`) |
+| ffmpeg | 7.1.5 with `-hwaccel vaapi` |
+| Packages | `ffmpeg vainfo intel-media-va-driver python3-numpy` |
+
+Confirm the profiles exist before comparing anything:
+
+```bash
+vainfo 2>/dev/null | grep -E 'H264|HEVC' | grep VLD
+```
+
+This is a completely different machine from the Rockchip board, and a
+completely different software architecture — see `60-vaapi-matrix.sh`'s header
+comment. Feed it the **same bytes**: copy the streams from `$CORPUS` on the
+Rockchip box, or use `samples/`. Regenerating the corpus separately on each host
+risks encoder-version differences and makes the comparison meaningless.
+
 ---
 
 ## 2. Build
@@ -252,7 +275,29 @@ compares by index and does not realign — treat `dropau` PSNR as indicative onl
 
 **Nondeterminism is real; run things more than once.** Any single run of the
 H.264 loss cases tells you almost nothing. `30-latch-race.sh` defaults to
-`N=10`; raise it with `N=30 ./scripts/30-latch-race.sh`.
+`N=10`; raise it with `N=30 ./scripts/30-latch-race.sh`. (The VAAPI failure, by
+contrast, is perfectly deterministic — 5/5 identical. Don't assume either way.)
+
+**On VA-API, "the decoder failed" usually means "the readback failed".** Three
+different things get conflated. Separate them, as `60-vaapi-matrix.sh` does:
+
+```bash
+# 1. readback — what a normal pipeline does; this is what dies
+ffmpeg -hwaccel vaapi -hwaccel_output_format vaapi -i in.h264 \
+       -vf 'hwdownload,format=nv12' -pix_fmt yuv420p -f rawvideo out.yuv
+# 2. decode only — no CPU transfer
+ffmpeg -hwaccel vaapi -hwaccel_output_format vaapi -i in.h264 -f null -
+# 3. is the surface actually good? re-encode on-GPU, never touching the CPU
+ffmpeg -hwaccel vaapi -hwaccel_output_format vaapi -i in.h264 -c:v h264_vaapi -qp 10 out.mp4
+```
+
+If 1 fails while 2 and 3 succeed, the hardware is fine and you are looking at
+ffmpeg's error propagation. Run with `-loglevel debug | grep -i 'sync surface'`
+to see the driver's actual verdict.
+
+**`local a=$1 b="$a"` is a bash trap.** Bash expands the whole command line
+before performing the assignments, so `$a` is empty (or, under `set -u`,
+aborts). Split it into two statements — this bit us in `60-vaapi-matrix.sh`.
 
 ---
 

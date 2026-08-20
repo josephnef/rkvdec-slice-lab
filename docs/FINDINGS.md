@@ -255,14 +255,126 @@ H.265, 4 slices/picture : 161 frames — IDENTICAL
 Zero differing pixels. Inserting AUDs (SigmaStar emits none) changes nothing.
 There is no encoder-side or decoder-side incompatibility at the happy path.
 
-## 9. Scope limits
+## 9. The VAAPI half of the claim — Intel N100, and it fails differently
 
-- **The mainline V4L2-stateless `rkvdec` path was not tested.** These results
-  are the vendor MPP userspace on a vendor kernel. "VAAPI on RK356x" means
-  `libva-v4l2-request` or GStreamer `v4l2codecs` over the stateless driver — a
-  different implementation. Nothing here transfers to it without re-measuring.
-- Only RK3588 (`HW_ID 0x53813f05` → `vdpu34x` HAL) was measured. Other Rockchip
-  parts route to different HAL files.
+The original claim was "rk3566 **or** VAAPI", so the VAAPI path was tested too:
+Radxa X4 (Intel N100, Alder Lake-N UHD Graphics), iHD 25.2.3, VA-API 1.22,
+Debian 13, ffmpeg 7.1.5 — fed the **byte-identical** SigmaStar streams.
+Raw output: `results/vaapi/vaapi-run.md`. Reproduce with `scripts/60-vaapi-matrix.sh`.
+
+Architecturally this is the *opposite* split from Rockchip. With `-hwaccel vaapi`
+libavcodec parses the bitstream and hands the GPU a `VASliceParameterBuffer`
+plus payload per slice; the GPU has no parser. So libavcodec gets a veto over
+what reaches the hardware, and the hardware never sees a "frame".
+
+### 9.1 H.264: the GPU decodes fine, the CPU cannot read the result
+
+```
+                       readback   gpu_decode   on_gpu_frames
+clean                  161        OK           161
+slice dropped           25        OK           161
+slice replayed          25        OK           161
+```
+
+Three separate probes, deliberately separated because they are easy to conflate:
+
+- **readback** — decode and `hwdownload` to CPU, i.e. what every normal pipeline
+  does. Dies at frame 25, which is exactly the first damaged picture.
+  Deterministic: `25 25 25 25 25` over five runs (contrast Rockchip's race).
+- **gpu_decode** — same decode with `-f null`, no readback. Completes, rc=0.
+- **on_gpu_frames** — re-encode the decoded surfaces with `h264_vaapi`, never
+  touching the CPU. All **161 frames** come out.
+
+So the hardware decoded the whole damaged stream. The exact failure is:
+
+```
+[AVHWFramesContext] Failed to sync surface 0xa: 23 (internal decoding error).
+[h264] Failed to transfer data to output frame: -5.
+... Conversion failed!
+```
+
+`vaSyncSurface()` returns `VA_STATUS_ERROR_DECODING_ERROR` (23) for the affected
+surface; libavutil turns that into `AVERROR(EIO)` and ffmpeg makes it fatal.
+ffmpeg's own counter in the same run says **"25 frames decoded; 0 decode
+errors"** — the decoder never complained, only the surface sync did.
+
+And the surface was fine. Comparing the on-GPU re-encodes of clean vs damaged
+(identical re-encode distortion on both sides, so it cancels):
+
+```
+frm    psnr   pix% maxdiff  dirty MB-rows
+ 25   69.27   0.35      33  47-64
+```
+
+69 dB, 0.35% of pixels, confined to the lost slice (rows 48-63) plus one
+deblocking row. The Intel GPU concealed it better than RKVDEC did (38 dB).
+
+**Same shape of conclusion as Rockchip: the silicon is fine, a software error
+policy kills the stream.** Different layer — there it was MPP skipping hardware
+submission, here it is ffmpeg refusing a surface the driver flagged.
+
+### 9.2 Slice replay does not port — and on HEVC it actively hurts
+
+This is the most important cross-platform result.
+
+**H.264:** libavcodec *rejects* the replayed slice outright:
+
+```
+[h264] Frame num change from 5 to 4
+[h264] decode_slice_header error
+```
+
+The substituted slice carries the previous picture's `frame_num`, and
+libavcodec validates that. The slice is discarded, so the repair is a **no-op** —
+`drop` and `repair` produce byte-identical damage (69.27 dB, 0.35%, rows 47-64
+on both). MPP tolerates the same stream only because its frame-boundary
+detection keys solely on `first_mb_in_slice == 0` and never checks `frame_num`.
+
+**H.265:** libavcodec accepts the replayed segment, and the result is *worse
+than doing nothing*:
+
+| | drop | replay |
+|---|---|---|
+| VAAPI / libavcodec | **62.97 dB** | 42.95 dB |
+| Rockchip MPP | 28.81 dB | **40.01 dB** |
+
+The repair inverts sign between the two stacks. On Rockchip it is the best
+option measured; on VAAPI it costs 20 dB.
+
+**Consequence for a NAL-repair loop:** replaying a raw slice is tuned to MPP's
+leniency and is not portable. To work on both, the substituted slice header must
+be **rewritten** to carry the current picture's `frame_num`, `pic_order_cnt_lsb`
+and reference-marking fields — not just copied. Without that rewrite, ship it
+only if you control the decoder.
+
+### 9.3 HEVC on VAAPI just works
+
+Unlike H.264, the HEVC path survives the loss completely — readback returns all
+161 frames, five runs out of five, no sync error. Damage is confined to the lost
+slice segment (MB rows 63-99) at 63 dB.
+
+So the two stacks fail in mirror-image ways:
+
+| | Rockchip MPP | Intel VAAPI |
+|---|---|---|
+| H.264 slice loss | nondeterministic freeze latch | deterministic fatal at readback; GPU picture perfect |
+| H.265 slice loss | silent corruption, smears past the slice, `errinfo` 0 | clean, contained, no error |
+| slice replay repair | helps a lot | no-op (H.264) or harmful (H.265) |
+
+## 10. Scope limits
+
+- **Three stacks were measured; a fourth was not.** Covered: Rockchip vendor MPP
+  on RK3588, Intel VAAPI (iHD) on N100, and libavcodec software as the control.
+  **Not** covered: the mainline **V4L2-stateless `rkvdec`** driver, which is what
+  `libva-v4l2-request` / GStreamer `v4l2codecs` use on RK356x. That is a third
+  implementation again, and §9 shows how far two stacks can diverge on the same
+  bytes — do not assume it behaves like either.
+- Only RK3588 (`HW_ID 0x53813f05` → `vdpu34x` HAL) was measured on the Rockchip
+  side. Other Rockchip parts route to different HAL files.
+- The VAAPI results are one driver on one GPU generation (iHD 25.2.3,
+  Alder Lake-N). The `vaSyncSurface` error-reporting behaviour in §9.1 is a
+  driver policy choice and may differ on other Intel generations, on AMD's
+  Mesa VAAPI, or on the older i965 driver.
 - Concealment quality is content-dependent. The synthetic clip has moderate
   motion; the camera scene is nearly static, which is why replay scores 64 dB
   there and 37 dB on the synthetic clip. Treat the *ordering* of the treatments

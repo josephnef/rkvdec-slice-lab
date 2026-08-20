@@ -5,24 +5,34 @@ Orientation for an agent working in this repo. The findings themselves live in
 
 ## What this is
 
-A testbench that answers **"can a Rockchip hardware decoder handle H.264/H.265
-with missing slices?"** by actually losing slices and measuring the output. It
-is a measurement repo, not a library. Nothing here ships into a product.
+A testbench that answers **"can a hardware decoder handle H.264/H.265 with
+missing slices?"** by actually losing slices and measuring the output, on two
+unrelated stacks. It is a measurement repo, not a library. Nothing here ships
+into a product.
 
-The answer is in `README.md`. Short version: the hardware copes; MPP's error
-bookkeeping does not. Don't restate that conclusion from memory — cite
-`docs/FINDINGS.md`, which carries the numbers, and `docs/MECHANISM.md`, which
-carries the `file:line` citations into MPP.
+The answer is in `README.md`. Short version: both hardware decoders cope; the
+software above them does not, in two unrelated ways. Don't restate that
+conclusion from memory — cite `docs/FINDINGS.md`, which carries the numbers, and
+`docs/MECHANISM.md`, which carries the `file:line` citations into MPP.
 
-## Scope limit — state it whenever you report a result
+## Scope — three stacks measured, one not. Say which, every time.
 
-Everything measured here is **RK3588 + vendor kernel 6.1.115 + vendor MPP
-userspace** over `/dev/mpp_service`. The mainline **V4L2 stateless `rkvdec`**
-path — which is what "VAAPI on RK356x" actually means (`libva-v4l2-request`,
-GStreamer `v4l2codecs`) — is a different implementation and was **not** tested.
-Do not let a finding silently generalise from one to the other. If asked about
-the stateless path, say it is untested and offer to measure it; the corpus and
-`nalcut.py`/`compare_yuv.py` carry over, only `slice_probe.c` needs a V4L2 sibling.
+Measured:
+- **Rockchip RK3588**, vendor kernel 6.1.115, vendor MPP over `/dev/mpp_service`
+  (`scripts/00`-`50`).
+- **Intel N100**, VA-API 1.22 / iHD 25.2.3, ffmpeg 7.1.5 (`scripts/60`).
+- **libavcodec software**, as the control on both boxes.
+
+NOT measured: the mainline **V4L2 stateless `rkvdec`** driver, which is what
+`libva-v4l2-request` / GStreamer `v4l2codecs` use on RK356x. If asked about it,
+say it is untested and offer to measure it; the corpus, `nalcut.py` and
+`compare_yuv.py` carry over, only `slice_probe.c` needs a V4L2 sibling.
+
+Never let a finding generalise silently between stacks. `docs/FINDINGS.md §9`
+exists because the two measured stacks behave in mirror-image ways on identical
+bytes — H.264 fails on one and works on the other, H.265 the reverse, and the
+slice-replay repair helps on one while hurting on the other. "Hardware decoders
+do X" is almost always the wrong sentence; name the stack.
 
 ## Running things
 
@@ -36,6 +46,14 @@ Scripts are numbered and run in order, on the decoder board:
 # optional, needs a SigmaStar camera (or use samples/):
 CAMERA=… CAMERA_PASS=… ./scripts/40-camera-slices.sh
 ./scripts/50-camera-matrix.sh
+```
+
+`scripts/60-vaapi-matrix.sh` runs on a **different machine** — an Intel/AMD box
+with VA-API — and needs the same stream bytes copied over, not regenerated:
+
+```bash
+./scripts/60-vaapi-matrix.sh                                   # H.264
+STREAM=sstar_slice.h265 CODEC=h265 SLICE=2 ./scripts/60-vaapi-matrix.sh
 ```
 
 Everything is parameterised in `scripts/env.sh`; override from the environment,
@@ -79,7 +97,15 @@ was actually reached and then caught.
 6. **Frame-count shifts break index-wise PSNR.** When whole access units are
    dropped, frame *i* of the damaged sequence is a different source frame from
    frame *i* of the clean one. `compare_yuv.py` compares by index and does not
-   realign. Treat `dropau` PSNR as indicative only, and say so.
+   realign. Treat `dropau` PSNR as indicative only, and say so. The same trap
+   fires when a decoder stops early: comparing a 25-frame output against a
+   161-frame reference silently compares only the first 25 and reports
+   "IDENTICAL", which means nothing.
+
+7. **On VA-API, separate decode from readback before concluding anything.**
+   "ffmpeg failed" usually means the CPU transfer failed, not the GPU. Probe all
+   three: readback (`hwdownload`), decode-only (`-f null`), and on-GPU re-encode
+   (`-c:v h264_vaapi`). `scripts/60-vaapi-matrix.sh` does this; copy the pattern.
 
 ## Dead ends — already tried, do not redo
 
@@ -97,6 +123,13 @@ was actually reached and then caught.
 - **Synthesised skip-slice concealment.** Not worth building: replaying the
   previous frame's slice already beats the computed ideal-frame-copy ceiling
   (36.7 dB vs 31.6 dB), so a correct `mb_skip_run` slice would score *worse*.
+- **Raw slice replay as a portable repair.** It works on MPP only because MPP's
+  boundary detection ignores `frame_num`. libavcodec validates it and rejects
+  the slice (`Frame num change from 5 to 4` / `decode_slice_header error`), so
+  the repair is a no-op on the VAAPI H.264 path and 20 dB *worse* than dropping
+  on the VAAPI HEVC path. Any portable version must rewrite the substituted
+  slice header (`frame_num`, `pic_order_cnt_lsb`, `dec_ref_pic_marking`), not
+  copy it. Don't re-propose plain replay as cross-decoder advice.
 
 ## Extending
 

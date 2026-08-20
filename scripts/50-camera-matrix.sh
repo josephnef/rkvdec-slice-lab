@@ -10,8 +10,8 @@ mkdir -p "$OUT"; need_disk "$OUT" 16384
 [ -f "$CORPUS/sstar_slice.h264" ] || die "no camera corpus in $CORPUS — run 40-camera-slices.sh"
 
 # Derive geometry from the stream instead of assuming it.
-read -r CW CH < <(ffprobe -v error -select_streams v:0 -show_entries stream=width,height \
-                  -of csv=p=0:s=' ' "$CORPUS/sstar_slice.h264")
+IFS=, read -r CW CH < <(ffprobe -v error -select_streams v:0 -show_entries stream=width,height \
+                  -of csv=p=0 "$CORPUS/sstar_slice.h264")
 FRAME_BYTES=$((CW * CH * 3 / 2))
 echo "== camera stream is ${CW}x${CH}, ${FRAME_BYTES} bytes/frame"
 

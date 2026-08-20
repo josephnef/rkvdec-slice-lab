@@ -1,40 +1,51 @@
 # rkvdec-slice-lab
 
-**Can a Rockchip hardware decoder handle H.264/H.265 video with missing slices?**
+**Can a hardware decoder handle H.264/H.265 video with missing slices?**
 
-Short answer: **yes, the hardware handles it fine.** It decodes the surviving
-slices and conceals the hole from a reference frame. What breaks is the software
-above it — Rockchip MPP has a nondeterministic bug that makes the decoder stop
-decoding and freeze on the last good frame, and it fires *more often the harder
-your application works*. That's why it looks like flaky silicon.
+Short answer: **yes — on both stacks tested, the hardware handles it fine.** It
+decodes the surviving slices and conceals the hole. What breaks is the software
+above it, and it breaks in two completely different ways: Rockchip MPP stops
+submitting work to the hardware and freezes on the last good frame, while
+ffmpeg's VAAPI path throws away a perfectly good GPU surface because the driver
+flagged it. Both look like flaky silicon. Neither is.
 
-This repo contains the testbench, the measurements, and step-by-step
-reproduction. Everything here was measured, not inferred.
+Measured on **Rockchip RK3588** (vendor MPP) and **Intel N100** (VAAPI/iHD),
+fed byte-identical streams from a real camera. This repo contains the testbench,
+the measurements, and step-by-step reproduction. Everything here was measured,
+not inferred.
 
 ---
 
 ## The claim under test
 
-> "rk3566/VAAPI hw decoders does not accept partial/missing/corrupt slices"
+> "rk3566 / VAAPI hw decoders does not accept partial/missing/corrupt slices"
 
-Three separate claims are tangled together there. They land differently:
+Several separate claims are tangled together there. They land differently:
 
 | Claim | Verdict | Evidence |
 |---|---|---|
 | Rockchip can't decode **sliced** video | **False** | 8-slice H.264 and 4-slice H.265 from a real SigmaStar camera decode on RKVDEC **bit-identical to libavcodec**, 161/161 frames, zero differing pixels |
 | Rockchip can't decode video with a **missing slice** | **False** | RKVDEC decodes the survivors and conceals the gap. Damage stayed inside the lost slice ±1 deblocking row; 2.81% of pixels wrong; PSNR 38 dB |
-| ...and so the stream dies | **True, and it's a real bug** | but it lives in MPP's error bookkeeping, not in the decoder |
+| **VAAPI** can't decode video with a missing slice | **False** | the Intel GPU decoded all 161 frames and concealed the hole at **69 dB**, damage confined to the lost slice |
+| ...and yet the stream dies on both | **True on both — two unrelated software bugs** | Rockchip: MPP stops submitting to hardware. VAAPI: ffmpeg refuses a surface the driver flagged, at the first CPU readback. |
 
-**Important scope limit:** this was measured on **RK3588 with the vendor kernel
-and the vendor MPP userspace**. The "VAAPI" path on RK356x is
-`libva-v4l2-request` or GStreamer `v4l2codecs` over the *stateless* rkvdec
-kernel driver — a completely different implementation that was **not** tested
-here. If your observation came from that path, these results do not transfer.
-See [docs/FINDINGS.md §7](docs/FINDINGS.md).
+Same bytes, both stacks, mirror-image symptoms:
+
+| | Rockchip MPP | Intel VAAPI |
+|---|---|---|
+| H.264 slice loss | nondeterministic freeze latch | **deterministic** fatal at readback; GPU picture is perfect |
+| H.265 slice loss | silent corruption, smears past the slice, `errinfo` 0 | clean, contained, no error |
+| slice-replay repair | helps a lot | no-op (H.264) or actively harmful (H.265) |
+
+**Remaining scope limit:** the mainline **V4L2-stateless `rkvdec`** driver —
+what `libva-v4l2-request` / GStreamer `v4l2codecs` use on RK356x — is a third
+implementation again and was **not** tested. Given how far the two measured
+stacks diverge on identical input, don't assume it matches either.
+See [docs/FINDINGS.md §10](docs/FINDINGS.md).
 
 ---
 
-## The three real defects
+## The real defects — Rockchip MPP (1-3), ffmpeg VAAPI (4)
 
 1. **A nondeterministic freeze latch (H.264).** A race between MPP's parser
    thread and its hardware-done callback. When the parser loses, MPP marks the
@@ -60,6 +71,23 @@ See [docs/FINDINGS.md §7](docs/FINDINGS.md).
    events latched while two didn't. Do not use `mpp_frame_get_errinfo()` to
    decide whether a frame is usable.
 
+4. **A good GPU surface thrown away (VAAPI).** The Intel GPU decodes the damaged
+   stream completely — 161/161 frames, hole concealed at 69 dB. But
+   `vaSyncSurface()` returns `VA_STATUS_ERROR_DECODING_ERROR` (23) for the
+   affected surface, libavutil maps that to `AVERROR(EIO)`, and ffmpeg makes it
+   fatal at the first CPU readback:
+
+   ```
+   [AVHWFramesContext] Failed to sync surface 0xa: 23 (internal decoding error).
+   [h264] Failed to transfer data to output frame: -5.
+   ... Conversion failed!
+   ```
+
+   In the same run ffmpeg reports **"25 frames decoded; 0 decode errors"** — the
+   decoder never complained, only the surface sync did. Deterministic, 5/5 runs.
+   Decode with `-f null` (no readback) or re-encode on-GPU and all 161 frames
+   come through.
+
 ---
 
 ## If you are building a NAL-repair loop
@@ -77,6 +105,15 @@ works, and beats every alternative measured:
 Because replay beats an ideal frame-copy, **don't** build a synthesised
 `mb_skip_run` concealment slice; it would be strictly worse and, with CABAC,
 much harder.
+
+> **It does not port as-is.** Raw slice replay works on MPP only because MPP's
+> frame-boundary detection ignores `frame_num`. libavcodec validates it and
+> rejects the replayed slice outright (`Frame num change from 5 to 4` /
+> `decode_slice_header error`), making the repair a **no-op** on H.264 — and on
+> HEVC it accepts the slice and lands 20 dB *worse* than simply dropping it
+> (42.95 dB vs 62.97 dB). To be portable the substituted slice header must be
+> **rewritten** with the current picture's `frame_num`, `pic_order_cnt_lsb` and
+> reference-marking fields, not merely copied. See [docs/FINDINGS.md §9.2](docs/FINDINGS.md).
 
 Five rules that fall out of the measurements:
 
@@ -114,6 +151,10 @@ git clone <this-repo> ~/rkvdec-slice-lab && cd ~/rkvdec-slice-lab
 # optional: real camera end-to-end
 CAMERA=192.168.1.10 CAMERA_PASS=secret ./scripts/40-camera-slices.sh
 ./scripts/50-camera-matrix.sh
+
+# on an Intel/AMD box with VA-API — the other half of the claim
+./scripts/60-vaapi-matrix.sh                                  # H.264
+STREAM=sstar_slice.h265 CODEC=h265 SLICE=2 ./scripts/60-vaapi-matrix.sh
 ```
 
 No camera? `samples/` has 2 s of real SigmaStar output, 8-slice H.264 and
@@ -135,8 +176,8 @@ tools/nalcut.py     Annex-B slice surgery: list/drop/repair/trunc/dropau/aud
 tools/slice_probe.c MPP decode harness that reports errinfo and dumps every frame
 tools/compare_yuv.py per-frame PSNR + damage localised to macroblock rows
 tools/freeze_check.py detects the freeze latch via bit-exact buffer periodicity
-scripts/           numbered, run in order
-results/           raw logs from the runs the docs quote
+scripts/           numbered; 00-50 Rockchip, 60 VA-API (different machine)
+results/           raw logs from the runs the docs quote, incl. results/vaapi/
 samples/           2 s of real SigmaStar multi-slice output
 ```
 
@@ -158,6 +199,7 @@ slices for H.264 and 4 slice segments for H.265.
 
 - Measured 2026-08-20 against MPP `develop` @ `c08762eb`, RK3588 vendor kernel
   6.1.115, RKVDEC `HW_ID 0x53813f05` (`HWID_VDPU38X`, served by the `vdpu34x` HAL).
+- VAAPI side: Intel N100 (Alder Lake-N), iHD 25.2.3, VA-API 1.22, ffmpeg 7.1.5.
 - The mainline V4L2-stateless rkvdec path is **untested**.
 - Not upstreamed to Rockchip. The `disable_error=1` workaround is userspace-only
   and needs no patch.
